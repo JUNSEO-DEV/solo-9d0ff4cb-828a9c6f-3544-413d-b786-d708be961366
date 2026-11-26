@@ -76,6 +76,7 @@
 <header>
   <h1>定时备份 · flock 锁文件检修台</h1>
   <div id="banner"></div>
+  <span id="ewChip" class="tag queued" title="事件日志后台批量写入状态"></span>
   <span class="mono" id="clock" style="color:var(--muted);margin-left:auto"></span>
 </header>
 
@@ -159,7 +160,8 @@
   </section>
 
   <section class="panel">
-    <h2>事件日志</h2>
+    <h2>事件日志（后台批量落盘，整批写成后才显示；重启后保留最近 40 条）</h2>
+    <div id="eventStatus" class="hint" style="margin:0 0 8px"></div>
     <div class="scroll mono" id="events" style="font-size:12px"></div>
   </section>
 </main>
@@ -285,6 +287,35 @@ function render(s) {
       <td class="mono">${esc(h.replaced_at)}</td>
       <td>${esc(h.note)}</td>
     </tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted)">无</td></tr>`;
+
+  const ew = s.event_writer || {};
+  const dropped = Number(ew.dropped_total || 0);
+  const dropColor = dropped > 0 ? "var(--err)" : "var(--muted)";
+  let writeState;
+  if (ew.failing) {
+    writeState = `<span class="stale">⚠ 写入出错，后台按序重试中：${esc(ew.error || ew.last_error || "")}`
+      + (ew.last_error_at ? `（${esc(ew.last_error_at)}）` : "") + `</span>`;
+  } else {
+    writeState = `<span style="color:var(--ok)">● 写入正常</span>`
+      + (ew.last_success_at ? ` · 上次整批写成 ${esc(ew.last_success_at)}` : "");
+  }
+  $("eventStatus").innerHTML =
+    `未读盘 <b class="mono">${esc(ew.pending ?? "—")}</b>`
+    + ` / 上限 <b class="mono">${esc(ew.max_pending ?? "—")}</b>（含正在写、重试中）`
+    + ` · 本次运行丢弃 <b style="color:${dropColor};font-size:13px">${dropped}</b> 条`
+    + ` · ${writeState}`;
+
+  const chip = $("ewChip");
+  if (ew.failing) {
+    chip.className = "tag error";
+    chip.textContent = `⚠ 事件写入出错，重试中 · 本次丢弃 ${dropped} 条`;
+  } else if (dropped > 0) {
+    chip.className = "tag waiting";
+    chip.textContent = `事件写入已恢复 · 本次共丢弃 ${dropped} 条`;
+  } else {
+    chip.className = "tag done";
+    chip.textContent = "事件后台写入正常 · 丢弃 0";
+  }
 
   $("events").innerHTML = s.events.map((e) =>
     `<div>[${esc(e.at)}] <b style="color:var(--accent)">${esc(e.kind)}</b> ${esc(e.message)}</div>`

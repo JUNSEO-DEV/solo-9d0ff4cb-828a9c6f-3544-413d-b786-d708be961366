@@ -30,6 +30,13 @@ docker compose up --build
 | `BM_MAX_INFLIGHT` | 6 | 同时在途（排队/持锁）任务上限 |
 | `BM_TICK_INTERVAL` | 0.3 | 后台调度循环周期秒数 |
 | `BM_LOCK_RETRY_INTERVAL` | 0.25 | worker 取锁轮询间隔秒数 |
+| `BM_EVENT_MAX_PENDING` | 500 | 尚未落盘事件上限（待写 + 正在写 + 失败重试中的整批一并计数），满了丢新事件 |
+| `BM_EVENT_BATCH_SIZE` | 20 | 事件后台批量写的单批最大条数 |
+| `BM_EVENT_FLUSH_INTERVAL` | 0.5 | 凑批最长等待秒数，超时即刷一批 |
+| `BM_EVENT_RETRY_INTERVAL` | 1.0 | 批次写失败后的退避重试秒数（按原顺序续写） |
+| `BM_EVENT_RECENT_LIMIT` | 200 | 内存中保留的已落盘事件条数（网页接口固定取最近 40） |
+| `BM_EVENT_WRITE_DELAY` | 0 | **仅验证用**：每次批次写前额外等待秒数，模拟慢盘 |
+| `BM_EVENT_PARTIAL_FAIL_ATTEMPTS` | 0 | **仅验证用**：前 N 次批次尝试真实写一半（含半行）后抛错 |
 | `PORT` | 8080 | HTTP 端口 |
 
 ## 页面能做什么
@@ -41,6 +48,10 @@ docker compose up --build
 - 查看每个任务的状态、PID、等待原因、**持有的锁 inode/代次**；
 - 查看内核视角的 **`/proc/locks`**（FLOCK 记录，并标注归属任务、代次、是否当前文件）；
 - 查看换锁历史与事件日志；页面每 2 秒自动刷新。
+- 事件日志走**后台批量写**：面板顶部实时显示未读盘条数/上限、**本次运行丢弃**
+  条数，以及写入是否出错（出错时显示错误并提示后台按序重试）。事件**整批落盘
+  成功后才出现在列表**；容器重启后仍展示最近 40 条已落盘事件，旧 `events.log`
+  的文本记录同样计入。
 
 ## 实现要点
 
@@ -82,20 +93,89 @@ worker 每一轮取锁都**重新 `open()` 当前锁路径**；若当轮没抢�
 全部通过才清除检修标志；等待中的 worker 下一轮轮询自行开跑，且锁的是最新文件。
 维护标志解析失败按 fail-closed 处理（视为检修中，禁止取锁）。
 
+### 事件日志：后台批量写、有界丢弃、失败续写每条一次
+
+备份/换锁/检修各动作产生的事件不再在 HTTP/调度线程里同步写盘，统一交给
+`app/eventlog.py` 的单后台线程（`event-writer`）：
+
+- **慢盘隔离**：业务线程只调用 `emit()`，在一把短锁内入队即返回，没有任何
+  磁盘 IO；日志盘卡住时网页发起备份/换锁/检修仍是毫秒级响应，调度线程也照常
+  spawn worker。写盘按 `BM_EVENT_BATCH_SIZE` / `BM_EVENT_FLUSH_INTERVAL`
+  合并批量追加并 `fsync`。
+- **有界 + 满则丢新**：未读盘事件数 = 待写队列 + **正在写或失败待重试的整批**，
+  上限 `BM_EVENT_MAX_PENDING`（默认 500）。满了之后新事件直接丢弃，只累加
+  本次运行的 `dropped_total`（重启归零），并由 `/api/snapshot` 的
+  `event_writer` 字段带到网页状态条；`pending` 任何时刻都不超过上限。
+- **整批才可见**：一批事件完整写 + `fsync` 成功后才整体追加进内存
+  `_persisted`，网页（与写入器统计取同一把锁的一致视图）不会显示写了一半的批。
+- **中途失败、每条一次、按序续写**：一批事件编码成连续字节 `blob`，并记录开写前
+  文件长度 `base`。某次尝试只写了一部分就报错时，磁盘多出的字节必为 `blob` 的
+  连续前缀；`_reconcile()` 按实际文件长度定位最后一个完整换行，把末尾半行
+  `truncate` 掉，重试只追加缺失后缀。因此恢复后严格按发生顺序续写，最终
+  `events.log` 中每条恰好一次，且不会残留半行。失败期间该批一直占用未读盘额度，
+  `event_writer.failing=true` 与错误信息显示在网页。
+- **重启可查最近 40 条，旧日志计入**：启动先修复上次进程被 kill 在写中途留下的
+  无换行半行，再读取 `events.log` 尾部（解析旧版 `时间 [类型] 内容` 行，无法
+  识别的行按 `raw` 原文保留）。文件位于命名卷 `/data/events.log`，
+  `docker compose restart` / 重建容器后网页仍给出最近 40 条（最新在前）。
+
 ### 目录结构
 
 ```
 app/
   config.py     # 路径与可调参数（全部来自环境变量，默认 /data）
   common.py     # 原子 JSON、维护标志、/proc/locks 解析
+  eventlog.py   # 事件后台批量写：有界队列/丢弃统计/半批失败对账续写/启动加载
   worker.py     # 备份子进程：闸门检查 + 真实 flock + 持锁计时
   app.py        # Flask、调度线程、换锁、停派/恢复核验、快照 API
-  templates/index.html  # 单页检修台（原生 JS，2s 自动刷新）
-scripts/smoke_test.py   # 端到端冒烟测试（自动起停服务）
+  templates/index.html  # 单页检修台（原生 JS，2s 自动刷新 + 事件写入状态条）
+scripts/smoke_test.py          # 锁场景 A/B 端到端冒烟
+scripts/verify_event_writer.py # 事件写入器确定性专项（41 项断言）
+scripts/verify_e2e_events.py   # 慢写/丢弃/半批失败/两次重启 E2E（93 项检查）
+scripts/verify_page_render.js  # node DOM 桩执行页面 JS，验证状态条与备份请求
 Dockerfile / docker-compose.yml / requirements.txt
 ```
 
 ## 实测结果
+
+### 事件日志后台批量写（本轮新增，实测）
+
+测试环境仍是 Linux 容器沙箱（无 Docker daemon，见“已知限制”第 1 条），用与
+镜像**完全相同的启动命令** `python -m app.app`（waitress，容器 `CMD` 同款）+
+独立临时数据目录（等价 compose 命名卷）验证；“重启”= SIGTERM 停进程后用同一
+数据目录重新 `python -m app.app`。
+
+- `scripts/verify_event_writer.py`：**41 项断言全部通过**。覆盖慢盘下
+  100 次 `emit` 总耗时 1.3ms、正在写的批次计入上限、满额后精确丢弃、整批写完
+  才进 `recent`、连续 2 次“写一半（第一行完整 + 第二行 3 字节半行）失败”后
+  截断续写且 6 条各出现一次且有序、旧格式加载、重启后最近 40 条窗口、
+  kill 半行修复。
+- `scripts/verify_e2e_events.py`：**93 项 HTTP 端到端检查全部通过**，关键实测：
+  - 注入 `BM_EVENT_WRITE_DELAY=1.5`（每批写前卡 1.5s）：慢写期间
+    `POST /api/backup` **5ms**、`POST /api/lock/replace` **6ms**、
+    `POST /api/maintenance/start` **4ms**、备份结束后恢复核验 **12ms**；
+    调度线程照常把备份派发到 `running`（实测 pid=438）；
+  - `BM_EVENT_MAX_PENDING=8` 下突发 40 次换锁，40/40 成功，所有请求最大耗时
+    **7ms**；快照显示 **dropped_total=38**、`pending=8` 始终不超上限
+    （当时已接收 9 = 1 已落盘 + 4 在写 + 4 排队，账目吻合）；
+  - 注入 `BM_EVENT_PARTIAL_FAIL_ATTEMPTS=3`：轮询到
+    `event_writer.failing=true` 且 `failures_total=3`；失败窗口内本批 6 条
+    不在网页、预置的两条旧记录始终可查；恢复后 6 条整批出现，磁盘
+    `events.log` 中每个标记恰好 1 次、顺序正确、无残留半行；
+  - 两次等价重启：预置 3 条旧格式 + 2 条新事件时第一次重启后 5 条全在、
+    旧记录计入；再造 45 条（共 50）后第二次重启，网页**恰好 40 条**，
+    最新为 RST-44、窗口 RST-05…RST-44，更老记录退出窗口但仍在文件中，
+    `dropped_total` 重启后归零。
+- `node scripts/verify_page_render.js`：用 DOM 桩真实执行页面内联 JS，
+  **9 项通过**：丢弃 42 条、出错文案/详情、`未读盘 8 / 上限 8`、正常态
+  “写入正常”均正确渲染，且执行 `startBackup()` 确实发出
+  `POST /api/backup` JSON（携带输入的 duration）。
+- 既有 `scripts/smoke_test.py` 锁场景 A/B + 页面场景 C 在改造后复跑通过
+  （注：该脚本场景 B 存在一个既有时序敏感点——多个 worker 同时 spawn 后
+  并非队列头必定先抢到 flock，宿主机高负载时偶发 j2 等锁超 30s；重跑即过，
+  与事件日志改造无关）。
+
+### 锁场景（原有能力，回归通过）
 
 测试环境：Linux 6.8（本机无 Docker 权限，使用与镜像同源的 Python 3.11 venv
 直接运行同一份代码；Dockerfile/compose 仅做静态校验）。
@@ -131,12 +211,29 @@ Dockerfile / docker-compose.yml / requirements.txt
 
 ## 已知限制 / 未完成项
 
-1. **本机未实际执行 `docker compose up`**：当前沙箱无 Docker 且无 root 安装权限，
-   交付前仅做了 compose YAML 解析与 Dockerfile 语法层面的检查；首次在有 Docker
-   的环境运行时请执行一次 `docker compose up --build` 复核。
+1. **本沙箱仍无法实际执行 `docker compose up`**：环境内没有 docker CLI/daemon、
+   无 `/var/run/docker.sock`、进程 `CapEff=0` 且无 root，GitHub/compose 二进制
+   下载超时、compose v1 的旧 PyYAML 也无法在本机编译。已做的等价核对：
+   compose YAML 解析通过、新增项均为 `config.py` 中存在的环境变量；用与镜像
+   `CMD` 完全相同的 `python -m app.app`（waitress）+ 独立数据目录（等价命名卷）
+   在 8080 实跑，并以 SIGTERM + 同目录重启验证了 `docker compose restart`
+   等价语义。**首次在有 Docker 的环境仍建议执行一次 `docker compose up --build`
+   做最终复核**（Dockerfile 已 `COPY app/`，新增 `app/eventlog.py` 会自动入镜像）。
 2. 单实例设计：状态中的内存队列依赖单进程，未做多副本协调；
-   `waitress` 单进程多线程 + 一个后台调度线程，请勿横向扩副本。
+   `waitress` 单进程多线程 + 一个后台调度线程 + 一个 event-writer 线程，
+   请勿横向扩副本（events.log 的续写对账也以单写入者为前提）。
 3. 页面无鉴权，定位为内网/本机检修工具；暴露到网络前需自行加反向代理认证。
 4. 任务状态文件保留最近 100 条（快照接口截断，文件仍在卷中），
-   无自动清理/归档任务。
-5. 未做单元测试级别的 mock 套件，自动化验证以端到端冒烟脚本为主。
+   无自动清理/归档任务；`events.log` 同样只追加、不轮转，长期运行需外部
+   logrotate/清理（网页只取最近 40 条，内存保留最近 `BM_EVENT_RECENT_LIMIT`）。
+5. 队列达到 `BM_EVENT_MAX_PENDING` 后新事件会被**直接丢弃且不补写**，只保留
+   本次运行的 `dropped_total`（进程重启归零，不跨运行累计）；磁盘持续故障时
+   最旧的在飞批次会无限重试并持续占额，期间新事件可能不断被丢——这是为保证
+   网页/调度不被慢盘阻塞而做的取舍。故障注入变量
+   `BM_EVENT_WRITE_DELAY` / `BM_EVENT_PARTIAL_FAIL_ATTEMPTS` 仅供验证，
+   正常部署请保持默认 0。
+6. 自动化验证以端到端脚本为主：除原有 `scripts/smoke_test.py` 外，新增
+   `scripts/verify_event_writer.py`（41 项）、
+   `scripts/verify_e2e_events.py`（93 项 HTTP 检查）和
+   `scripts/verify_page_render.js`（11 项页面 JS 检查）；未接入 pytest 体系。
+   原冒烟脚本场景 B 有一个既有的、与本次改造无关的调度时序敏感点（见上）。

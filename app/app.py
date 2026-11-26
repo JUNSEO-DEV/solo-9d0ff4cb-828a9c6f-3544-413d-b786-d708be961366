@@ -32,6 +32,7 @@ from .common import (
     read_maintenance,
     write_maintenance,
 )
+from .eventlog import EventWriter
 
 TERMINAL_STATES = {"done", "error"}
 LIVE_STATES = {"queued", "waiting", "running"}
@@ -60,13 +61,24 @@ class Console:
         self.lock = threading.RLock()
         self.queue: deque[str] = deque()          # 待派发 job_id
         self.procs: dict[str, subprocess.Popen] = {}
-        self.events: deque[dict] = deque(maxlen=200)
         self._job_seq = 0
         self._last_schedule = 0.0
         self._stop = threading.Event()
+        # 事件日志全部走后台批量写入器：构造时即加载旧 events.log，
+        # 且必须先于 _ensure_lock_file/_reconcile 启动，避免漏掉启动事件。
+        self.event_writer = EventWriter(
+            config.EVENTS_PATH,
+            max_pending=config.EVENT_MAX_PENDING,
+            batch_size=config.EVENT_BATCH_SIZE,
+            flush_interval=config.EVENT_FLUSH_INTERVAL,
+            retry_interval=config.EVENT_RETRY_INTERVAL,
+            recent_limit=config.EVENT_RECENT_LIMIT,
+            write_delay=config.EVENT_WRITE_DELAY,
+            partial_fail_attempts=config.EVENT_PARTIAL_FAIL_ATTEMPTS,
+        )
+        self.event_writer.start()
         self._ensure_lock_file()
         self._reconcile_on_startup()
-        self._load_events()
 
     # ------------------------------------------------------------------ #
     # 持久化辅助
@@ -99,29 +111,12 @@ class Console:
         return history
 
     def log_event(self, kind: str, message: str) -> None:
-        event = {"at": now_str(), "kind": kind, "message": message}
-        self.events.append(event)
-        try:
-            with open(config.EVENTS_PATH, "a", encoding="utf-8") as fh:
-                fh.write(f"{event['at']} [{kind}] {message}\n")
-        except OSError:
-            pass
+        """事件只入后台批量写队列；慢盘/故障都不会阻塞调用方。
 
-    def _load_events(self) -> None:
-        try:
-            with open(config.EVENTS_PATH, "r", encoding="utf-8") as fh:
-                lines = fh.readlines()[-200:]
-        except FileNotFoundError:
-            return
-        for line in lines:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            parts = line.split(" [", 1)
-            if len(parts) == 2:
-                at, rest = parts
-                kind, _, message = rest.partition("] ")
-                self.events.append({"at": at, "kind": kind, "message": message})
+        队列（含正在写、失败待重试的批次）达到上限时由 EventWriter 直接
+        丢弃并累加本次运行的 dropped_total，不在这里做任何重试或 IO。
+        """
+        self.event_writer.emit(kind, message)
 
     # ------------------------------------------------------------------ #
     # 锁文件
@@ -433,6 +428,7 @@ class Console:
             inflight = sum(1 for j in jobs
                            if j.get("state") in LIVE_STATES
                            and pid_alive(j.get("pid")))
+            events_view, writer_stats = self.event_writer.snapshot_view(40)
             return {
                 "now": now_str(),
                 "maintenance": maint,
@@ -456,7 +452,10 @@ class Console:
                 "jobs": jobs,
                 "proc_locks": flocks,
                 "history": list(reversed(history)),
-                "events": list(self.events)[-40:][::-1],
+                # 只展示已整批落盘的最近 40 条（最新在前）；
+                # 尚未写成的批次不会提前出现在这里。与写入器状态取一致视图。
+                "events": events_view,
+                "event_writer": writer_stats,
             }
 
 
@@ -507,7 +506,20 @@ def api_maint_resume():
 
 
 def main() -> None:
+    import signal
+
     from waitress import serve
+
+    def _shutdown(signum, _frame) -> None:
+        # docker stop / compose restart 发 SIGTERM：给事件写入器一个短促的
+        # 尽力冲刷窗口。没写完也安全——启动时会修复半行，已 fsync 的都在。
+        try:
+            console.event_writer.stop(timeout=3.0)
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
 
     thread = threading.Thread(target=console.run_forever, name="dispatcher",
                               daemon=True)

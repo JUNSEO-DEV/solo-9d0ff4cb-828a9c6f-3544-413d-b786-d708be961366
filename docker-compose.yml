@@ -12,6 +12,12 @@ services:
       BM_SCHEDULE_INTERVAL: "0"
       # 同时在途（排队/持锁）任务上限
       BM_MAX_INFLIGHT: "6"
+      # 事件日志：未读盘事件上限（待写+正在写+重试中），满了丢新事件
+      BM_EVENT_MAX_PENDING: "500"
+      # 事件日志：单批条数 / 凑批秒数 / 失败重试秒数
+      BM_EVENT_BATCH_SIZE: "20"
+      BM_EVENT_FLUSH_INTERVAL: "0.5"
+      BM_EVENT_RETRY_INTERVAL: "1"
       PORT: "8080"
     volumes:
       - backup_data:/data
